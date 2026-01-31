@@ -3,6 +3,7 @@
 Simple HID reader for Moza Racing Sim devices.
 Reads raw input data from the device (steering, pedals, buttons, etc.)
 Displays visual bars for steering, throttle, and brake.
+Sends control commands to Arduino via serial.
 """
 
 import hid
@@ -10,13 +11,58 @@ import time
 import sys
 import os
 import struct
+import serial
+import serial.tools.list_ports
 
 # Moza Racing vendor ID (common ones)
 MOZA_VENDOR_IDS = [0x346E]  # Moza Racing VID
 
+# Arduino vendor IDs (common ones)
+ARDUINO_VIDS = [0x2341, 0x2A03, 0x1A86, 0x10C4, 0x0403, 0x067B]  # Arduino, CH340, CP210x, FTDI, Prolific
+
 # Bar display settings
 BAR_WIDTH = 50
 STEERING_BAR_WIDTH = 50
+
+# Serial settings
+SERIAL_BAUDRATE = 115200
+SERIAL_UPDATE_MS = 10  # 10ms update rate (100Hz)
+ARDUINO_PORT = "/dev/cu.usbmodem1101"  # Hardcoded Arduino COM port (change as needed)
+
+
+def find_arduino_port():
+    """Find connected Arduino serial port."""
+    ports = serial.tools.list_ports.comports()
+    arduino_ports = []
+    
+    for port in ports:
+        # Check by VID or common Arduino identifiers
+        is_arduino = (
+            (port.vid and port.vid in ARDUINO_VIDS) or
+            'arduino' in port.description.lower() or
+            'ch340' in port.description.lower() or
+            'cp210' in port.description.lower() or
+            'ftdi' in port.description.lower() or
+            'usb serial' in port.description.lower()
+        )
+        
+        if is_arduino:
+            arduino_ports.append(port)
+    
+    return arduino_ports
+
+
+def list_serial_ports():
+    """List all available serial ports."""
+    ports = serial.tools.list_ports.comports()
+    print("\nAvailable Serial Ports:")
+    print("-" * 50)
+    
+    for port in ports:
+        vid_str = f"0x{port.vid:04X}" if port.vid else "N/A"
+        print(f"  {port.device}: {port.description} (VID: {vid_str})")
+    
+    return ports
 
 
 def clear_line():
@@ -108,13 +154,24 @@ def list_hid_devices():
     return devices, moza_devices
 
 
-def read_device(device_info):
-    """Read data from a HID device and display visual bars."""
+def read_device(device_info, serial_port=None):
+    """Read data from a HID device, display visual bars, and send to Arduino."""
     vid = device_info['vendor_id']
     pid = device_info['product_id']
     product = device_info.get('product_string', 'Unknown')
     
     print(f"\nConnecting to: {product} (VID: 0x{vid:04X}, PID: 0x{pid:04X})")
+    
+    # Open serial port if provided
+    ser = None
+    if serial_port:
+        try:
+            ser = serial.Serial(serial_port, SERIAL_BAUDRATE, timeout=0.1)
+            time.sleep(2)  # Wait for Arduino to reset
+            print(f"Serial connected to: {serial_port} @ {SERIAL_BAUDRATE} baud")
+        except Exception as e:
+            print(f"Warning: Could not open serial port {serial_port}: {e}")
+            ser = None
     
     try:
         # Open device
@@ -124,20 +181,28 @@ def read_device(device_info):
         
         print("Connected! Reading data... (Press Ctrl+C to stop)")
         print("Turn your wheel LEFT and RIGHT to calibrate steering range!")
-        print("Press THROTTLE and BRAKE to see which bytes change.\n")
+        if ser:
+            print(f"Sending commands to Arduino at {1000/SERIAL_UPDATE_MS:.0f}Hz\n")
+        else:
+            print("No Arduino connected - display only mode\n")
         
         # Initial display
-        print("\n" * 11)  # Reserve space for display
+        print("\n" * 13)  # Reserve space for display
         
         last_data = None
+        last_serial_send = 0
         
         # Hardcoded steering range (from calibration)
         steering_min = 16777217
         steering_max = 33554177
         
+        # Current values for serial output
+        steering_out = 127  # 0-255, 127 = center
+        throttle_out = 0    # 0-255, 0 = stop
         
         while True:
             data = device.read(64)
+            current_time = time.time() * 1000  # ms
             
             if data:
                 last_data = data
@@ -173,13 +238,33 @@ def read_device(device_info):
                     throttle = 0
                     brake = 0
                 
+                # ============================================
+                # Convert to 0-255 for serial output
+                # Steering: 0 = left, 127 = center, 255 = right
+                # Throttle: 0 = stop, 255 = full
+                # ============================================
+                steering_range = display_max - display_min
+                if steering_range > 0:
+                    steering_normalized = (steering - display_min) / steering_range
+                    steering_normalized = max(0.0, min(1.0, steering_normalized))
+                    steering_out = int(steering_normalized * 255)
+                else:
+                    steering_out = 127
+                
+                # Throttle: map 0-65535 to 0-255
+                throttle_out = int((throttle / 65535) * 255)
+                throttle_out = max(0, min(255, throttle_out))
+                
                 # Move cursor up and redraw
-                sys.stdout.write('\033[11F')  # Move up 11 lines
+                sys.stdout.write('\033[13F')  # Move up 13 lines
                 
                 # Show first 16 bytes with their indices for debugging
                 raw_display = ""
                 for i in range(min(16, len(data))):
                     raw_display += f"{i:2d}:{data[i]:3d} "
+                
+                # Serial status
+                serial_status = f"Arduino: {serial_port}" if ser else "Arduino: Not connected"
                 
                 # Draw the display
                 print("┌" + "─" * 78 + "┐")
@@ -189,14 +274,24 @@ def read_device(device_info):
                 print(f"│  {draw_pedal_bar(throttle, 65535, 'THROTTLE'):74} │")
                 print(f"│  {draw_pedal_bar(brake, 65535, 'BRAKE'):74} │")
                 print("│" + " " * 78 + "│")
+                print(f"│  Serial Output: <{steering_out:3d},{throttle_out:3d}>   {serial_status:40} │")
+                print("│" + " " * 78 + "│")
                 print(f"│  Raw bytes (index:value):                                                    │")
                 print(f"│  {raw_display:76} │")
-                print(f"│  Throttle={throttle:5d}/65535   Brake={brake:5d}/65535                                   │")
                 print("└" + "─" * 78 + "┘")
                 
                 sys.stdout.flush()
             
-            time.sleep(0.016)  # ~60fps update rate
+            # Send serial command at 10ms intervals (100Hz)
+            if ser and (current_time - last_serial_send) >= SERIAL_UPDATE_MS:
+                command = f"<{steering_out},{throttle_out}>\n"
+                try:
+                    ser.write(command.encode())
+                except Exception as e:
+                    pass  # Ignore serial write errors
+                last_serial_send = current_time
+            
+            time.sleep(0.001)  # 1ms loop for responsive serial timing
             
     except KeyboardInterrupt:
         print("\n\nStopped by user.")
@@ -208,14 +303,21 @@ def read_device(device_info):
         print(f"\nError: {e}")
     finally:
         device.close()
-        print("Device closed.")
+        print("HID device closed.")
+        if ser:
+            ser.close()
+            print("Serial port closed.")
 
 
 def main():
-    print("\n🏎️  Moza Racing Sim HID Reader")
+    print("\n🏎️  Moza Racing Sim HID Reader + Arduino Controller")
     print("=" * 70)
     
-    # List all devices
+    # Use hardcoded Arduino port
+    serial_port = ARDUINO_PORT
+    print(f"\nUsing hardcoded Arduino port: {serial_port}")
+    
+    # List all HID devices
     all_devices, moza_devices = list_hid_devices()
     
     if not all_devices:
@@ -226,7 +328,7 @@ def main():
     if moza_devices:
         print(f"\nFound {len(moza_devices)} Moza device(s)!")
         print("Auto-selecting first Moza device...")
-        read_device(moza_devices[0])
+        read_device(moza_devices[0], serial_port)
     else:
         # Fall back to manual selection if no Moza device found
         print("\nNo Moza devices auto-detected.")
@@ -241,7 +343,7 @@ def main():
             
             device_index = int(choice)
             if 0 <= device_index < len(all_devices):
-                read_device(all_devices[device_index])
+                read_device(all_devices[device_index], serial_port)
             else:
                 print(f"Invalid selection. Please enter 0-{len(all_devices)-1}")
         except ValueError:
